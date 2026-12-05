@@ -1,0 +1,2549 @@
+local player = game.Players.LocalPlayer
+local UIS = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local Players = game:GetService("Players")
+local CoreGui = game:GetService("CoreGui")
+local Workspace = game:GetService("Workspace")
+local Stats = game:GetService("Stats")
+local Lighting = game:GetService("Lighting")
+
+local SOUND_ID = "rbxassetid://9120263997"
+local AUTO_BG_IMAGE_ID = "rbxassetid://89087041687113"
+local TOGGLE_ICON_TEXT = "K_A"
+local BASE_EQUIP_DELAY = 0.25
+local MIN_GAP = 1.6
+local FOLLOW_MIN_GAP = 0.08
+local FOLLOW_LEAD_MAX = 0.52
+local BASE_CPS = 20
+local SPEED_MULTIPLIER = 0.75
+local CPS = BASE_CPS * SPEED_MULTIPLIER
+local STEP_INTERVAL = 1 / CPS
+local DEFAULT_RESOLUTION = 0.76
+local SENSITIVITY_MULTIPLIER = 3
+
+local FOLLOW_STRENGTH = 1.35
+local reactionPercent = 10
+local REACTION_MIN = 10
+local REACTION_MAX = 100
+local REACTION_STEP = 10
+
+local function safeCall(fn, ...)
+	if type(fn) ~= "function" then return nil end
+	local ok, res = pcall(fn, ...)
+	if ok then return res end
+	return nil
+end
+
+-- ============ SCREEN / CAMERA SENSITIVITY (3X) ============
+local baseDeltaSensitivity = nil
+local function applyScreenSensitivity()
+	safeCall(function()
+		if baseDeltaSensitivity == nil then
+			local cur = tonumber(UIS.DeltaSensitivity)
+			baseDeltaSensitivity = (cur and cur > 0) and cur or 1
+		end
+		UIS.DeltaSensitivity = math.clamp(baseDeltaSensitivity * SENSITIVITY_MULTIPLIER, 0.1, 20)
+	end)
+end
+
+applyScreenSensitivity()
+
+-- ============ ENV & SESSION PROTECTION ============
+local SESSION_TOKEN = tostring(os.clock()) .. "_" .. tostring(math.random(100000, 999999))
+local env = (type(getgenv) == "function" and safeCall(getgenv)) or _G
+
+if type(env) == "table" then
+	env.AssistV1_Session = SESSION_TOKEN
+	env.AssistV1_Active = true
+end
+
+local function isSessionValid()
+	if type(env) == "table" and env.AssistV1_Session ~= nil then
+		return env.AssistV1_Session == SESSION_TOKEN and env.AssistV1_Active == true
+	end
+	return true
+end
+
+local function getEquipReactionDelay()
+	local speedFactor = math.clamp(reactionPercent / 100, 0.1, 1.0)
+	return math.max(0.01, BASE_EQUIP_DELAY * (1.25 - speedFactor))
+end
+
+local TARGET_NAME = "mvnk08"
+local TARGET_ID = nil
+local previousTargetId = nil
+local targetDesc = nil
+local loadingExternalAvatar = false
+
+local Avatar = nil
+task.spawn(function()
+	safeCall(function()
+		local raw = game:HttpGet("https://rawz.vercel.app/Avatar")
+		if type(raw) == "string" and #raw > 0 then
+			local fn = loadstring(raw)
+			if type(fn) == "function" then
+				Avatar = fn()
+			end
+		end
+	end)
+end)
+
+local BOMB_KEYWORDS = {
+	"bomb", "timebomb", "time bomb", "c4", "explosive", "tnt", "grenade",
+	"قنبلة", "بومب", "تايم"
+}
+
+local TEAM_KEYS = {
+	"Team", "team", "TeamId", "teamId", "teamID",
+	"TeamName", "teamName", "TeamColor", "teamColor",
+	"Side", "side", "SideId", "sideId",
+	"Squad", "squad", "SquadId", "squadId",
+	"Party", "party", "PartyId", "partyId",
+	"Clan", "clan", "ClanId", "clanId",
+	"Group", "group", "GroupId", "groupId",
+	"Alliance", "alliance", "Ally", "ally",
+	"Faction", "faction", "FactionId", "factionId",
+	"Role", "role",
+	"PlayerTeam", "playerTeam", "PlayerTeamId", "playerTeamId",
+	"MatchTeam", "matchTeam", "MatchTeamId", "matchTeamId",
+	"Objective", "objective", "ObjId", "objId",
+	"Teammate", "teammate"
+}
+
+local function sameValue(a, b)
+	if a == nil or b == nil then return false end
+	if typeof(a) == "string" and a == "" then return false end
+	if typeof(b) == "string" and b == "" then return false end
+	if typeof(a) == "number" and typeof(b) == "number" and a == 0 and b == 0 then
+		return false
+	end
+	return a == b
+end
+
+local function hasSharedValueObject(containerA, containerB)
+	if not containerA or not containerB then return false end
+	for _, key in ipairs(TEAM_KEYS) do
+		local objA = containerA:FindFirstChild(key)
+		local objB = containerB:FindFirstChild(key)
+		if objA and objB and objA.ClassName == objB.ClassName then
+			if objA:IsA("ValueBase") and sameValue(objA.Value, objB.Value) then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+local function isTeammate(otherPlayer)
+	if not otherPlayer or otherPlayer == player then return true end
+
+	local mt, tt = player.Team, otherPlayer.Team
+	if mt ~= nil and tt ~= nil and mt == tt then return true end
+
+	local mc, tc = player.TeamColor, otherPlayer.TeamColor
+	local function realColor(c)
+		return c ~= nil
+			and c ~= BrickColor.new("White")
+			and c ~= BrickColor.new("Institutional white")
+			and c ~= BrickColor.new("Medium stone grey")
+			and c ~= BrickColor.new("Dark stone grey")
+	end
+	if realColor(mc) and realColor(tc) and mc == tc then return true end
+
+	for _, k in ipairs(TEAM_KEYS) do
+		if sameValue(player:GetAttribute(k), otherPlayer:GetAttribute(k)) then
+			return true
+		end
+	end
+
+	local mcC, tcC = player.Character, otherPlayer.Character
+	if mcC and tcC then
+		for _, k in ipairs(TEAM_KEYS) do
+			if sameValue(mcC:GetAttribute(k), tcC:GetAttribute(k)) then
+				return true
+			end
+		end
+
+		local mh = mcC:FindFirstChildOfClass("Humanoid")
+		local th = tcC:FindFirstChildOfClass("Humanoid")
+		if mh and th then
+			for _, k in ipairs(TEAM_KEYS) do
+				if sameValue(mh:GetAttribute(k), th:GetAttribute(k)) then
+					return true
+				end
+			end
+		end
+
+		local myHighlight = mcC:FindFirstChildOfClass("Highlight")
+		local theirHighlight = tcC:FindFirstChildOfClass("Highlight")
+		if myHighlight and theirHighlight then
+			if myHighlight.FillColor == theirHighlight.FillColor
+				or myHighlight.OutlineColor == theirHighlight.OutlineColor then
+				return true
+			end
+		end
+
+		local myBox = mcC:FindFirstChildOfClass("SelectionBox")
+		local theirBox = tcC:FindFirstChildOfClass("SelectionBox")
+		if myBox and theirBox and myBox.Color == theirBox.Color then
+			return true
+		end
+	end
+
+	if hasSharedValueObject(player, otherPlayer) then return true end
+	if hasSharedValueObject(player:FindFirstChild("leaderstats"), otherPlayer:FindFirstChild("leaderstats")) then
+		return true
+	end
+	if hasSharedValueObject(mcC, tcC) then return true end
+
+	return false
+end
+
+local function getProtectedParent()
+	local targetParent = nil
+	safeCall(function()
+		if type(gethui) == "function" then
+			targetParent = gethui()
+		end
+	end)
+	if not targetParent then
+		targetParent = player:FindFirstChild("PlayerGui") or player:WaitForChild("PlayerGui")
+	end
+	return targetParent
+end
+
+local playerGui = player:WaitForChild("PlayerGui")
+local uiParent = getProtectedParent()
+
+for _, container in ipairs({ uiParent, playerGui, CoreGui }) do
+	if container then
+		safeCall(function()
+			local old = container:FindFirstChild("AssistV1")
+			if old then old:Destroy() end
+			local oldFps = container:FindFirstChild("CustomFPSStatsUI")
+			if oldFps then oldFps:Destroy() end
+		end)
+	end
+end
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "AssistV1"
+gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = true
+gui.DisplayOrder = 999999
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+gui.Parent = uiParent
+
+local BLACK        = Color3.fromRGB(16, 17, 22)
+local CARD_BG      = Color3.fromRGB(28, 30, 38)
+local INPUT_BG     = Color3.fromRGB(36, 39, 50)
+local LIGHT_BROWN  = Color3.fromRGB(196, 154, 108)
+local RED          = Color3.fromRGB(180, 25, 42)
+local RED_LIGHT    = Color3.fromRGB(255, 75, 90)
+local WHITE        = Color3.fromRGB(255, 255, 255)
+local GRAY         = Color3.fromRGB(175, 178, 188)
+local GOLD         = Color3.fromRGB(255, 200, 80)
+local GREEN        = Color3.fromRGB(20, 150, 75)
+local GREEN_LIGHT  = Color3.fromRGB(115, 255, 175)
+local GLASS_ACTIVE = Color3.fromRGB(215, 222, 232)
+local GLASS_IDLE   = Color3.fromRGB(95, 100, 112)
+
+local function tween(object, duration, properties, style)
+	if not object or not object.Parent then return nil end
+	local anim = TweenService:Create(
+		object,
+		TweenInfo.new(duration, style or Enum.EasingStyle.Quint, Enum.EasingDirection.Out),
+		properties
+	)
+	anim:Play()
+	return anim
+end
+
+local function addCorner(object, radius)
+	local c = Instance.new("UICorner")
+	c.CornerRadius = UDim.new(0, radius)
+	c.Parent = object
+	return c
+end
+
+local resolutionAlwaysActive = false
+local resolutionConn = nil
+
+local function startAlwaysResolution()
+	if resolutionAlwaysActive then return end
+	resolutionAlwaysActive = true
+
+	safeCall(function()
+		if type(env) == "table" then
+			env.Resolution = {
+				[".gg/scripters"] = DEFAULT_RESOLUTION
+			}
+			if env.gg_scripters == nil then
+				env.gg_scripters = "Aori0001"
+			end
+		end
+		if not resolutionConn then
+			resolutionConn = RunService.RenderStepped:Connect(function()
+				if not resolutionAlwaysActive or not isSessionValid() then return end
+				safeCall(function()
+					if type(env) == "table" then
+						if type(env.Resolution) ~= "table" then
+							env.Resolution = { [".gg/scripters"] = DEFAULT_RESOLUTION }
+						elseif env.Resolution[".gg/scripters"] == nil then
+							env.Resolution[".gg/scripters"] = DEFAULT_RESOLUTION
+						end
+					end
+					local currentCam = Workspace.CurrentCamera
+					if currentCam then
+						local rawRes = (type(env) == "table" and env.Resolution and env.Resolution[".gg/scripters"]) or DEFAULT_RESOLUTION
+						local res = math.clamp(tonumber(rawRes) or DEFAULT_RESOLUTION, 0.40, 1.0)
+						currentCam.CFrame = currentCam.CFrame * CFrame.new(0, 0, 0, 1, 0, 0, 0, res, 0, 0, 0, 1)
+					end
+				end)
+			end)
+		end
+	end)
+end
+
+local PANEL_W = 272
+local PANEL_H = 188
+local DEFAULT_FRAME_POS = UDim2.new(0.5, -math.floor(PANEL_W / 2), 0.22, 0)
+
+local frame = Instance.new("Frame")
+frame.Name = "AutoStabCard"
+frame.Size = UDim2.new(0, PANEL_W, 0, PANEL_H)
+frame.Position = DEFAULT_FRAME_POS
+frame.BackgroundColor3 = BLACK
+frame.BackgroundTransparency = 0.78
+frame.BorderSizePixel = 0
+frame.ClipsDescendants = true
+frame.ZIndex = 1
+frame.Parent = gui
+addCorner(frame, 15)
+
+local frameScale = Instance.new("UIScale")
+frameScale.Name = "ShowAnimScale"
+frameScale.Scale = 1
+frameScale.Parent = frame
+
+local frameStroke = Instance.new("UIStroke")
+frameStroke.Color = Color3.fromRGB(255, 255, 255)
+frameStroke.Transparency = 0.72
+frameStroke.Thickness = 1.1
+frameStroke.Parent = frame
+
+local bgImage = Instance.new("ImageLabel")
+bgImage.Name = "AutoBackgroundImage"
+bgImage.Size = UDim2.fromScale(1, 1)
+bgImage.Position = UDim2.fromScale(0, 0)
+bgImage.BackgroundTransparency = 1
+bgImage.Image = AUTO_BG_IMAGE_ID
+bgImage.ImageTransparency = 0
+bgImage.ScaleType = Enum.ScaleType.Crop
+bgImage.BorderSizePixel = 0
+bgImage.ZIndex = 1
+bgImage.Parent = frame
+addCorner(bgImage, 15)
+
+local bgOverlay = Instance.new("Frame")
+bgOverlay.Size = UDim2.fromScale(1, 1)
+bgOverlay.BackgroundColor3 = BLACK
+bgOverlay.BackgroundTransparency = 0.94
+bgOverlay.BorderSizePixel = 0
+bgOverlay.ZIndex = 2
+bgOverlay.Parent = frame
+addCorner(bgOverlay, 15)
+
+local headerLabel = Instance.new("TextLabel")
+headerLabel.Size = UDim2.new(1, -134, 0, 18)
+headerLabel.Position = UDim2.new(0, 10, 0, 8)
+headerLabel.BackgroundTransparency = 1
+headerLabel.Text = "Kira Assist v1 (beta)"
+headerLabel.TextColor3 = WHITE
+headerLabel.Font = Enum.Font.GothamBold
+headerLabel.TextSize = 12
+headerLabel.TextXAlignment = Enum.TextXAlignment.Right
+headerLabel.ZIndex = 3
+headerLabel.Parent = frame
+
+local subHeader = Instance.new("TextLabel")
+subHeader.Size = UDim2.new(1, -134, 0, 14)
+subHeader.Position = UDim2.new(0, 10, 0, 25)
+subHeader.BackgroundTransparency = 1
+subHeader.Text = "تتبع أقصى • سرعة ردة الفعل"
+subHeader.TextColor3 = GRAY
+subHeader.Font = Enum.Font.Gotham
+subHeader.TextSize = 10
+subHeader.TextXAlignment = Enum.TextXAlignment.Right
+subHeader.ZIndex = 3
+subHeader.Parent = frame
+
+local reactionBtn = Instance.new("TextButton")
+reactionBtn.Name = "ReactionSpeedBtn"
+reactionBtn.Size = UDim2.new(0, 48, 0, 22)
+reactionBtn.Position = UDim2.new(1, -126, 0, 9)
+reactionBtn.BackgroundColor3 = CARD_BG
+reactionBtn.BackgroundTransparency = 0.62
+reactionBtn.Text = reactionPercent .. "%"
+reactionBtn.TextColor3 = GREEN_LIGHT
+reactionBtn.Font = Enum.Font.GothamBold
+reactionBtn.TextSize = 10
+reactionBtn.AutoButtonColor = false
+reactionBtn.BorderSizePixel = 0
+reactionBtn.ZIndex = 8
+reactionBtn.Parent = frame
+addCorner(reactionBtn, 7)
+
+local reactionBtnStroke = Instance.new("UIStroke")
+reactionBtnStroke.Color = GREEN_LIGHT
+reactionBtnStroke.Transparency = 0.45
+reactionBtnStroke.Thickness = 1
+reactionBtnStroke.Parent = reactionBtn
+
+local function updateReactionDisplay()
+	reactionBtn.Text = reactionPercent .. "%"
+	if reactionPercent >= 80 then
+		reactionBtn.TextColor3 = GOLD
+		reactionBtnStroke.Color = GOLD
+	else
+		reactionBtn.TextColor3 = GREEN_LIGHT
+		reactionBtnStroke.Color = GREEN_LIGHT
+	end
+end
+
+reactionBtn.MouseButton1Click:Connect(function()
+	if reactionPercent >= REACTION_MAX then
+		reactionPercent = REACTION_MIN
+	else
+		reactionPercent = math.min(REACTION_MAX, reactionPercent + REACTION_STEP)
+	end
+
+	updateReactionDisplay()
+	tween(reactionBtn, 0.07, { Size = UDim2.new(0, 44, 0, 20) })
+	task.wait(0.07)
+	tween(reactionBtn, 0.1, { Size = UDim2.new(0, 48, 0, 22) })
+end)
+
+local uiLocked = false
+
+local lockBtn = Instance.new("TextButton")
+lockBtn.Name = "LockUiBtn"
+lockBtn.Size = UDim2.new(0, 62, 0, 22)
+lockBtn.Position = UDim2.new(1, -72, 0, 9)
+lockBtn.BackgroundColor3 = GLASS_IDLE
+lockBtn.BackgroundTransparency = 0.66
+lockBtn.Text = "🔓 لوك"
+lockBtn.TextColor3 = WHITE
+lockBtn.Font = Enum.Font.GothamBold
+lockBtn.TextSize = 10
+lockBtn.AutoButtonColor = false
+lockBtn.BorderSizePixel = 0
+lockBtn.ZIndex = 8
+lockBtn.Parent = frame
+addCorner(lockBtn, 7)
+
+local lockBtnStroke = Instance.new("UIStroke")
+lockBtnStroke.Color = WHITE
+lockBtnStroke.Transparency = 0.65
+lockBtnStroke.Thickness = 1
+lockBtnStroke.Parent = lockBtn
+
+local autoBtn = Instance.new("TextButton")
+autoBtn.Name = "AutoToggleBtn"
+autoBtn.Size = UDim2.new(0.47, -11, 0, 44)
+autoBtn.Position = UDim2.new(0, 10, 0, 44)
+autoBtn.BackgroundColor3 = GLASS_IDLE
+autoBtn.BackgroundTransparency = 0.66
+autoBtn.Text = "أوتو: مغلق"
+autoBtn.TextColor3 = GREEN_LIGHT
+autoBtn.Font = Enum.Font.GothamBold
+autoBtn.TextSize = 12
+autoBtn.AutoButtonColor = false
+autoBtn.BorderSizePixel = 0
+autoBtn.ZIndex = 4
+autoBtn.Parent = frame
+addCorner(autoBtn, 10)
+
+local autoBtnStroke = Instance.new("UIStroke")
+autoBtnStroke.Color = WHITE
+autoBtnStroke.Transparency = 0.6
+autoBtnStroke.Thickness = 1
+autoBtnStroke.Parent = autoBtn
+
+local stabBtn = Instance.new("TextButton")
+stabBtn.Name = "StabToggleBtn"
+stabBtn.Size = UDim2.new(0.47, -11, 0, 44)
+stabBtn.Position = UDim2.new(0.53, 1, 0, 44)
+stabBtn.BackgroundColor3 = GLASS_IDLE
+stabBtn.BackgroundTransparency = 0.72
+stabBtn.Text = "دعس: مغلق"
+stabBtn.TextColor3 = WHITE
+stabBtn.Font = Enum.Font.GothamBold
+stabBtn.TextSize = 12
+stabBtn.AutoButtonColor = false
+stabBtn.BorderSizePixel = 0
+stabBtn.ZIndex = 4
+stabBtn.Parent = frame
+addCorner(stabBtn, 10)
+
+local stabBtnStroke = Instance.new("UIStroke")
+stabBtnStroke.Color = WHITE
+stabBtnStroke.Transparency = 0.68
+stabBtnStroke.Thickness = 1
+stabBtnStroke.Parent = stabBtn
+
+local qualityBtn = Instance.new("TextButton")
+qualityBtn.Name = "QualityToggleBtn"
+qualityBtn.Size = UDim2.new(1, -20, 0, 26)
+qualityBtn.Position = UDim2.new(0, 10, 0, 93)
+qualityBtn.BackgroundColor3 = GLASS_IDLE
+qualityBtn.BackgroundTransparency = 0.66
+qualityBtn.Text = "جودة: مغلق"
+qualityBtn.TextColor3 = GOLD
+qualityBtn.Font = Enum.Font.GothamBold
+qualityBtn.TextSize = 11
+qualityBtn.AutoButtonColor = false
+qualityBtn.BorderSizePixel = 0
+qualityBtn.ZIndex = 4
+qualityBtn.Parent = frame
+addCorner(qualityBtn, 8)
+
+local qualityBtnStroke = Instance.new("UIStroke")
+qualityBtnStroke.Color = GOLD
+qualityBtnStroke.Transparency = 0.55
+qualityBtnStroke.Thickness = 1
+qualityBtnStroke.Parent = qualityBtn
+
+local userBox = Instance.new("TextBox")
+userBox.Name = "UsernameInput"
+userBox.Size = UDim2.new(0.64, -12, 0, 30)
+userBox.Position = UDim2.new(0, 10, 0, 125)
+userBox.BackgroundColor3 = INPUT_BG
+userBox.BackgroundTransparency = 0.62
+userBox.PlaceholderText = "Username (e.g. mvnk08)"
+userBox.PlaceholderColor3 = GRAY
+userBox.Text = TARGET_NAME
+userBox.TextColor3 = WHITE
+userBox.Font = Enum.Font.GothamBold
+userBox.TextSize = 11
+userBox.ClearTextOnFocus = false
+userBox.BorderSizePixel = 0
+userBox.ZIndex = 5
+userBox.Parent = frame
+addCorner(userBox, 8)
+
+local userBoxStroke = Instance.new("UIStroke")
+userBoxStroke.Color = WHITE
+userBoxStroke.Transparency = 0.68
+userBoxStroke.Thickness = 1
+userBoxStroke.Parent = userBox
+
+local changeUserBtn = Instance.new("TextButton")
+changeUserBtn.Name = "ChangeUserBtn"
+changeUserBtn.Size = UDim2.new(0.36, -12, 0, 30)
+changeUserBtn.Position = UDim2.new(0.64, 2, 0, 125)
+changeUserBtn.BackgroundColor3 = GREEN
+changeUserBtn.BackgroundTransparency = 0.62
+changeUserBtn.Text = "Change"
+changeUserBtn.TextColor3 = WHITE
+changeUserBtn.Font = Enum.Font.GothamBold
+changeUserBtn.TextSize = 11
+changeUserBtn.AutoButtonColor = false
+changeUserBtn.BorderSizePixel = 0
+changeUserBtn.ZIndex = 5
+changeUserBtn.Parent = frame
+addCorner(changeUserBtn, 8)
+
+local avatarStatusLabel = Instance.new("TextLabel")
+avatarStatusLabel.Name = "AvatarStatusLabel"
+avatarStatusLabel.Size = UDim2.new(1, -20, 0, 16)
+avatarStatusLabel.Position = UDim2.new(0, 10, 0, 162)
+avatarStatusLabel.BackgroundTransparency = 1
+avatarStatusLabel.Text = "Avatar: " .. TARGET_NAME .. " • Owned UI"
+avatarStatusLabel.TextColor3 = GOLD
+avatarStatusLabel.Font = Enum.Font.Gotham
+avatarStatusLabel.TextSize = 10
+avatarStatusLabel.TextXAlignment = Enum.TextXAlignment.Right
+avatarStatusLabel.ZIndex = 4
+avatarStatusLabel.Parent = frame
+
+local dragArea = Instance.new("TextButton")
+dragArea.Size = UDim2.new(1, -130, 0, 44)
+dragArea.Position = UDim2.new(0, 0, 0, 0)
+dragArea.BackgroundTransparency = 1
+dragArea.Text = ""
+dragArea.ZIndex = 6
+dragArea.Parent = frame
+
+local dragging, dragStart, startPos, dragInput = false, nil, nil, nil
+local savedFramePos = DEFAULT_FRAME_POS
+
+dragArea.InputBegan:Connect(function(input)
+	if uiLocked then return end
+	if input.UserInputType == Enum.UserInputType.Touch
+	or input.UserInputType == Enum.UserInputType.MouseButton1 then
+		dragging = true
+		dragStart = input.Position
+		startPos = frame.Position
+		dragInput = input
+	end
+end)
+
+UIS.InputChanged:Connect(function(input)
+	if uiLocked or not dragging then return end
+	if input.UserInputType == Enum.UserInputType.MouseMovement or input == dragInput then
+		local delta = input.Position - dragStart
+		savedFramePos = UDim2.new(
+			startPos.X.Scale, startPos.X.Offset + delta.X,
+			startPos.Y.Scale, startPos.Y.Offset + delta.Y
+		)
+		frame.Position = savedFramePos
+	end
+end)
+
+UIS.InputEnded:Connect(function(input)
+	if input == dragInput or input.UserInputType == Enum.UserInputType.MouseButton1 then
+		dragging = false
+		dragInput = nil
+	end
+end)
+
+local HIDE_W = 48
+local HIDE_H = 44
+local DEFAULT_HIDE_POS = UDim2.new(0.5, -math.floor(HIDE_W / 2), 0.22, PANEL_H + 8)
+local savedHidePos = DEFAULT_HIDE_POS
+
+local hideBtn = Instance.new("TextButton")
+hideBtn.Name = "HideToggle"
+hideBtn.Size = UDim2.new(0, HIDE_W, 0, HIDE_H)
+hideBtn.Position = DEFAULT_HIDE_POS
+hideBtn.BackgroundColor3 = BLACK
+hideBtn.BackgroundTransparency = 0.08
+hideBtn.Text = ""
+hideBtn.AutoButtonColor = false
+hideBtn.BorderSizePixel = 0
+hideBtn.ZIndex = 10
+hideBtn.Parent = gui
+addCorner(hideBtn, 10)
+
+local hideLetter = Instance.new("TextLabel")
+hideLetter.Name = "StaticKA"
+hideLetter.Size = UDim2.fromScale(1, 1)
+hideLetter.Position = UDim2.fromScale(0.5, 0.5)
+hideLetter.AnchorPoint = Vector2.new(0.5, 0.5)
+hideLetter.BackgroundTransparency = 1
+hideLetter.Rotation = 0
+hideLetter.Text = TOGGLE_ICON_TEXT
+hideLetter.TextColor3 = WHITE
+hideLetter.TextSize = 15
+hideLetter.Font = Enum.Font.GothamBlack
+hideLetter.ZIndex = 11
+hideLetter.Parent = hideBtn
+
+local hideStroke = Instance.new("UIStroke")
+hideStroke.Color = WHITE
+hideStroke.Transparency = 0.55
+hideStroke.Thickness = 1.4
+hideStroke.Parent = hideBtn
+
+local hideDragging = false
+local hideMoved = false
+local hideDragStart = nil
+local hideStartPos = nil
+local hideDragInput = nil
+
+hideBtn.InputBegan:Connect(function(input)
+	if uiLocked then return end
+	if input.UserInputType == Enum.UserInputType.Touch
+	or input.UserInputType == Enum.UserInputType.MouseButton1 then
+		hideDragging = true
+		hideMoved = false
+		hideDragStart = input.Position
+		hideStartPos = hideBtn.Position
+		hideDragInput = input
+	end
+end)
+
+UIS.InputChanged:Connect(function(input)
+	if uiLocked or not hideDragging then return end
+	if input.UserInputType == Enum.UserInputType.MouseMovement or input == hideDragInput then
+		local delta = input.Position - hideDragStart
+		if delta.Magnitude > 5 then
+			hideMoved = true
+		end
+		if hideMoved then
+			savedHidePos = UDim2.new(
+				hideStartPos.X.Scale, hideStartPos.X.Offset + delta.X,
+				hideStartPos.Y.Scale, hideStartPos.Y.Offset + delta.Y
+			)
+			hideBtn.Position = savedHidePos
+		end
+	end
+end)
+
+UIS.InputEnded:Connect(function(input)
+	if input == hideDragInput or input.UserInputType == Enum.UserInputType.MouseButton1 then
+		hideDragging = false
+		hideDragInput = nil
+	end
+end)
+
+local uiVisible = true
+local showAnimToken = 0
+
+local function playShowFrameAnimation()
+	showAnimToken += 1
+	local currentToken = showAnimToken
+	frame.Visible = true
+
+	if frameScale then
+		frameScale.Scale = 0.82
+	end
+	frame.BackgroundTransparency = 0.92
+	frame.Position = UDim2.new(
+		savedFramePos.X.Scale, savedFramePos.X.Offset,
+		savedFramePos.Y.Scale, savedFramePos.Y.Offset + 12
+	)
+
+	if frameScale then
+		tween(frameScale, 0.28, { Scale = 1 }, Enum.EasingStyle.Back)
+	end
+	tween(frame, 0.22, {
+		BackgroundTransparency = 0.78,
+		Position = savedFramePos
+	}, Enum.EasingStyle.Quint)
+
+	task.delay(0.3, function()
+		if currentToken == showAnimToken and uiVisible and not dragging then
+			frame.Position = savedFramePos
+			if frameScale then
+				frameScale.Scale = 1
+			end
+		end
+	end)
+end
+
+-- ============ QUALITY / COMPACT ANIMATED CYBER HUD FPS & PING SYSTEM ============
+local qualityEnabled = false
+local qualityConnections = {}
+local qualityQueue = {}
+local fpsStatsGui = nil
+local fpsStatsContainer = nil
+local fpsStatsLabel = nil
+local fpsRenderConn = nil
+local fpsFrameCounter = 0
+local fpsElapsed = 0
+local fpsAnimToken = 0
+
+local FIXED_FPS_POS = UDim2.new(0, 12, 0, 48)
+local HIDDEN_FPS_POS = UDim2.new(0, -320, 0, 48)
+
+local POST_FX = {
+	BloomEffect = true,
+	BlurEffect = true,
+	ColorCorrectionEffect = true,
+	SunRaysEffect = true,
+	DepthOfFieldEffect = true,
+}
+
+local function setUiLocked(locked)
+	uiLocked = locked
+	if uiLocked then
+		dragging = false
+		dragInput = nil
+		hideDragging = false
+		hideDragInput = nil
+		lockBtn.Text = "🔒 مقفل"
+		lockBtn.TextColor3 = GOLD
+		tween(lockBtn, 0.16, { BackgroundColor3 = RED, BackgroundTransparency = 0.52 })
+		tween(frameStroke, 0.16, { Color = GOLD, Transparency = 0.35 })
+		tween(hideStroke, 0.16, { Color = GOLD, Transparency = 0.3 })
+	else
+		lockBtn.Text = "🔓 لوك"
+		lockBtn.TextColor3 = WHITE
+		tween(lockBtn, 0.16, { BackgroundColor3 = GLASS_IDLE, BackgroundTransparency = 0.66 })
+		tween(frameStroke, 0.16, { Color = WHITE, Transparency = 0.72 })
+		tween(hideStroke, 0.16, { Color = WHITE, Transparency = 0.55 })
+	end
+end
+
+lockBtn.MouseButton1Click:Connect(function()
+	setUiLocked(not uiLocked)
+end)
+
+hideBtn.MouseButton1Click:Connect(function()
+	if uiLocked then return end
+	if hideMoved then
+		hideMoved = false
+		return
+	end
+	uiVisible = not uiVisible
+
+	tween(hideBtn, 0.08, { BackgroundColor3 = BLACK, BackgroundTransparency = 0.25 })
+	task.delay(0.08, function()
+		if hideBtn and hideBtn.Parent then
+			tween(hideBtn, 0.14, {
+				BackgroundColor3 = BLACK,
+				BackgroundTransparency = uiVisible and 0.08 or 0.18
+			})
+		end
+	end)
+
+	if uiVisible then
+		playShowFrameAnimation()
+	else
+		showAnimToken += 1
+		frame.Visible = false
+	end
+end)
+
+local function stopFpsCounter()
+	if fpsRenderConn then
+		safeCall(function() fpsRenderConn:Disconnect() end)
+		fpsRenderConn = nil
+	end
+	fpsFrameCounter = 0
+	fpsElapsed = 0
+end
+
+local function startFpsCounter()
+	stopFpsCounter()
+	fpsRenderConn = RunService.RenderStepped:Connect(function(dt)
+		if not qualityEnabled or not isSessionValid() then return end
+		fpsFrameCounter += 1
+		fpsElapsed += (dt and dt > 0 and dt) or (1 / 60)
+
+		if fpsElapsed >= 0.30 then
+			local fps = fpsFrameCounter / fpsElapsed
+			fpsFrameCounter = 0
+			fpsElapsed = 0
+
+			local pingMs = 0
+			safeCall(function()
+				local net = Stats:FindFirstChild("Network")
+				local serverStats = net and net:FindFirstChild("ServerStatsItem")
+				local dataPing = serverStats and serverStats:FindFirstChild("Data Ping")
+				if dataPing then
+					pingMs = math.floor(dataPing:GetValue())
+				else
+					pingMs = math.floor(player:GetNetworkPing() * 1000)
+				end
+			end)
+			pingMs = math.max(0, pingMs)
+
+			local voltVal = 12
+			safeCall(function()
+				local mem = Stats:GetTotalMemoryUsageMb()
+				if mem and mem > 0 then
+					voltVal = math.clamp(math.floor((mem / 120) + 10), 10, 24)
+				end
+			end)
+
+			if fpsStatsLabel and fpsStatsLabel.Parent then
+				fpsStatsLabel.Text = string.format("FPS: %.2f | %d PING: %dV", fps, pingMs, voltVal)
+			end
+		end
+	end)
+end
+
+local function buildCompactCyberHud(parentGui)
+	fpsAnimToken += 1
+	local currentToken = fpsAnimToken
+
+	local HUD_W = 296
+	local HUD_H = 32
+
+	local rootHud = Instance.new("Frame")
+	rootHud.Name = "CyberHUDRoot"
+	rootHud.Size = UDim2.new(0, HUD_W, 0, HUD_H)
+	rootHud.Position = HIDDEN_FPS_POS
+	rootHud.BackgroundTransparency = 1
+	rootHud.BorderSizePixel = 0
+	rootHud.ZIndex = 10
+	rootHud.Parent = parentGui
+
+	local hudScale = Instance.new("UIScale")
+	hudScale.Name = "HudScale"
+	hudScale.Scale = 0.85
+	hudScale.Parent = rootHud
+
+	local mainW = 248
+	local mainH = 24
+
+	local outerBorder = Instance.new("Frame")
+	outerBorder.Name = "OuterBorder"
+	outerBorder.Size = UDim2.new(0, mainW, 0, mainH)
+	outerBorder.Position = UDim2.new(0, 3, 0, 4)
+	outerBorder.BackgroundColor3 = Color3.fromRGB(245, 245, 245)
+	outerBorder.BorderSizePixel = 0
+	outerBorder.ZIndex = 11
+	outerBorder.Parent = rootHud
+
+	local innerBody = Instance.new("Frame")
+	innerBody.Name = "InnerBody"
+	innerBody.Size = UDim2.new(1, -3, 1, -3)
+	innerBody.Position = UDim2.new(0, 1.5, 0, 1.5)
+	innerBody.BackgroundColor3 = Color3.fromRGB(8, 9, 12)
+	innerBody.ClipsDescendants = true
+	innerBody.BorderSizePixel = 0
+	innerBody.ZIndex = 12
+	innerBody.Parent = outerBorder
+
+	local lightSweep = Instance.new("Frame")
+	lightSweep.Name = "LightSweep"
+	lightSweep.Size = UDim2.new(0, 34, 1, 0)
+	lightSweep.Position = UDim2.new(0, -40, 0, 0)
+	lightSweep.BackgroundColor3 = WHITE
+	lightSweep.BackgroundTransparency = 0.92
+	lightSweep.BorderSizePixel = 0
+	lightSweep.ZIndex = 13
+	lightSweep.Parent = innerBody
+
+	local sweepGrad = Instance.new("UIGradient")
+	sweepGrad.Transparency = NumberSequence.new({
+		NumberSequenceKeypoint.new(0, 1),
+		NumberSequenceKeypoint.new(0.5, 0.45),
+		NumberSequenceKeypoint.new(1, 1)
+	})
+	sweepGrad.Parent = lightSweep
+
+	local topLeftAccent = Instance.new("Frame")
+	topLeftAccent.Size = UDim2.new(0, 34, 0, 3.5)
+	topLeftAccent.Position = UDim2.new(0, 4, 0, 2)
+	topLeftAccent.BackgroundColor3 = WHITE
+	topLeftAccent.BorderSizePixel = 0
+	topLeftAccent.ZIndex = 14
+	topLeftAccent.Parent = rootHud
+
+	local topLeftSlant = Instance.new("Frame")
+	topLeftSlant.Size = UDim2.new(0, 9, 0, 3.5)
+	topLeftSlant.Position = UDim2.new(0, 34, 0, 3)
+	topLeftSlant.Rotation = 35
+	topLeftSlant.BackgroundColor3 = WHITE
+	topLeftSlant.BorderSizePixel = 0
+	topLeftSlant.ZIndex = 14
+	topLeftSlant.Parent = rootHud
+
+	local topMidAccent = Instance.new("Frame")
+	topMidAccent.Size = UDim2.new(0, 62, 0, 1.5)
+	topMidAccent.Position = UDim2.new(0, 42, 0, 3)
+	topMidAccent.BackgroundColor3 = Color3.fromRGB(220, 224, 230)
+	topMidAccent.BorderSizePixel = 0
+	topMidAccent.ZIndex = 14
+	topMidAccent.Parent = rootHud
+
+	local bottomLeftAccent = Instance.new("Frame")
+	bottomLeftAccent.Size = UDim2.new(0, 56, 0, 3.5)
+	bottomLeftAccent.Position = UDim2.new(0, 11, 0, 26.5)
+	bottomLeftAccent.BackgroundColor3 = WHITE
+	bottomLeftAccent.BorderSizePixel = 0
+	bottomLeftAccent.ZIndex = 14
+	bottomLeftAccent.Parent = rootHud
+
+	local bottomLeftSlant = Instance.new("Frame")
+	bottomLeftSlant.Size = UDim2.new(0, 9, 0, 3.5)
+	bottomLeftSlant.Position = UDim2.new(0, 5, 0, 25)
+	bottomLeftSlant.Rotation = 40
+	bottomLeftSlant.BackgroundColor3 = WHITE
+	bottomLeftSlant.BorderSizePixel = 0
+	bottomLeftSlant.ZIndex = 14
+	bottomLeftSlant.Parent = rootHud
+
+	local cutTL = Instance.new("Frame")
+	cutTL.Size = UDim2.new(0, 10, 0, 10)
+	cutTL.Position = UDim2.new(0, -4, 0, -4)
+	cutTL.Rotation = 45
+	cutTL.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
+	cutTL.BackgroundTransparency = 0.25
+	cutTL.BorderSizePixel = 0
+	cutTL.ZIndex = 13
+	cutTL.Parent = outerBorder
+
+	local cutBL = Instance.new("Frame")
+	cutBL.Size = UDim2.new(0, 10, 0, 10)
+	cutBL.Position = UDim2.new(0, -4, 1, -6)
+	cutBL.Rotation = 45
+	cutBL.BackgroundColor3 = Color3.fromRGB(18, 18, 22)
+	cutBL.BackgroundTransparency = 0.25
+	cutBL.BorderSizePixel = 0
+	cutBL.ZIndex = 13
+	cutBL.Parent = outerBorder
+
+	local wingBack = Instance.new("Frame")
+	wingBack.Size = UDim2.new(0, 58, 0, 19)
+	wingBack.Position = UDim2.new(0, mainW - 10, 0, 6)
+	wingBack.BackgroundColor3 = Color3.fromRGB(8, 9, 12)
+	wingBack.BorderSizePixel = 0
+	wingBack.ZIndex = 12
+	wingBack.Parent = rootHud
+
+	local wingStroke = Instance.new("UIStroke")
+	wingStroke.Color = Color3.fromRGB(240, 240, 240)
+	wingStroke.Thickness = 1.3
+	wingStroke.Parent = wingBack
+
+	local chevrons = {}
+	local baseColors = {
+		Color3.fromRGB(145, 148, 155),
+		Color3.fromRGB(255, 255, 255),
+		Color3.fromRGB(255, 255, 255),
+		Color3.fromRGB(255, 255, 255),
+	}
+	for idx = 1, 4 do
+		local stripe = Instance.new("Frame")
+		stripe.Name = "Chevron_" .. idx
+		stripe.Size = UDim2.new(0, 5, 0, 14)
+		stripe.Position = UDim2.new(0, 9 + (idx - 1) * 10.5, 0.5, 0)
+		stripe.AnchorPoint = Vector2.new(0.5, 0.5)
+		stripe.Rotation = 32
+		stripe.BackgroundColor3 = baseColors[idx]
+		stripe.BorderSizePixel = 0
+		stripe.ZIndex = 15
+		stripe.Parent = wingBack
+		chevrons[idx] = stripe
+	end
+
+	local label = Instance.new("TextLabel")
+	label.Name = "HudStatsText"
+	label.Size = UDim2.new(1, -18, 1, 0)
+	label.Position = UDim2.new(0, 10, 0, 0)
+	label.BackgroundTransparency = 1
+	label.TextColor3 = WHITE
+	label.TextXAlignment = Enum.TextXAlignment.Left
+	label.TextYAlignment = Enum.TextYAlignment.Center
+	label.Font = Enum.Font.GothamBold
+	label.TextSize = 11
+	label.Text = "FPS: 60.00 | 15 PING: 12V"
+	label.ZIndex = 16
+	label.Parent = innerBody
+
+	tween(rootHud, 0.34, { Position = FIXED_FPS_POS }, Enum.EasingStyle.Back)
+	tween(hudScale, 0.34, { Scale = 1 }, Enum.EasingStyle.Back)
+
+	task.spawn(function()
+		while rootHud and rootHud.Parent and qualityEnabled and currentToken == fpsAnimToken and isSessionValid() do
+			for idx = 1, 4 do
+				local c = chevrons[idx]
+				if c and c.Parent then
+					tween(c, 0.14, { BackgroundTransparency = 0.55, Size = UDim2.new(0, 6, 0, 16) }, Enum.EasingStyle.Sine)
+					task.delay(0.14, function()
+						if c and c.Parent then
+							tween(c, 0.18, { BackgroundTransparency = 0, Size = UDim2.new(0, 5, 0, 14) }, Enum.EasingStyle.Sine)
+						end
+					end)
+				end
+				task.wait(0.08)
+			end
+
+			if lightSweep and lightSweep.Parent then
+				lightSweep.Position = UDim2.new(0, -40, 0, 0)
+				tween(lightSweep, 0.75, { Position = UDim2.new(1, 10, 0, 0) }, Enum.EasingStyle.Quad)
+			end
+
+			task.wait(1.6)
+		end
+	end)
+
+	return rootHud, label
+end
+
+local function ensureFpsStatsUi()
+	if fpsStatsGui and fpsStatsGui.Parent and fpsStatsContainer and fpsStatsContainer.Parent then
+		fpsStatsGui.Enabled = true
+		fpsStatsContainer.Position = FIXED_FPS_POS
+		startFpsCounter()
+		return
+	end
+
+	local targetP = getProtectedParent()
+	local old = targetP:FindFirstChild("CustomFPSStatsUI")
+	if old then old:Destroy() end
+
+	fpsStatsGui = Instance.new("ScreenGui")
+	fpsStatsGui.Name = "CustomFPSStatsUI"
+	fpsStatsGui.ResetOnSpawn = false
+	fpsStatsGui.IgnoreGuiInset = true
+	fpsStatsGui.DisplayOrder = 999998
+	fpsStatsGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+	fpsStatsGui.Parent = targetP
+
+	fpsStatsContainer, fpsStatsLabel = buildCompactCyberHud(fpsStatsGui)
+	startFpsCounter()
+end
+
+local function hideFpsStatsUi()
+	stopFpsCounter()
+	fpsAnimToken += 1
+	local guiToClose = fpsStatsGui
+	local containerToClose = fpsStatsContainer
+	fpsStatsGui = nil
+	fpsStatsContainer = nil
+	fpsStatsLabel = nil
+
+	if containerToClose and containerToClose.Parent then
+		local sc = containerToClose:FindFirstChild("HudScale")
+		if sc then
+			tween(sc, 0.2, { Scale = 0.8 }, Enum.EasingStyle.Quint)
+		end
+		tween(containerToClose, 0.22, { Position = HIDDEN_FPS_POS }, Enum.EasingStyle.Quint)
+		task.delay(0.24, function()
+			if guiToClose and guiToClose.Parent then
+				safeCall(function() guiToClose:Destroy() end)
+			end
+		end)
+	elseif guiToClose then
+		safeCall(function() guiToClose:Destroy() end)
+	end
+end
+
+local function processQualityInstance(inst)
+	if not qualityEnabled or not inst or not inst.Parent then return end
+	if inst:IsDescendantOf(gui) or (fpsStatsGui and inst:IsDescendantOf(fpsStatsGui)) then return end
+
+	if inst:IsA("TextLabel") or inst:IsA("TextButton") or inst:IsA("TextBox") then
+		if inst.Text ~= "" and inst.Text ~= " " then
+			inst.TextColor3 = Color3.fromRGB(255, 255, 255)
+			inst.TextStrokeTransparency = 0
+			inst.TextStrokeColor3 = Color3.fromRGB(255, 255, 255)
+
+			local s = inst:FindFirstChildOfClass("UIStroke")
+			if not s then
+				s = Instance.new("UIStroke")
+				s.Parent = inst
+			end
+			s.Color = Color3.fromRGB(255, 255, 255)
+			s.Thickness = 2.5
+			s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+		end
+		return
+	end
+
+	if inst:IsA("BasePart") then
+		pcall(function()
+			inst.Material = Enum.Material.SmoothPlastic
+			inst.CastShadow = false
+			inst.Reflectance = 0
+		end)
+		return
+	end
+
+	if inst:IsA("ParticleEmitter") or inst:IsA("Trail") or inst:IsA("Beam")
+		or inst:IsA("Smoke") or inst:IsA("Fire") or inst:IsA("Sparkles")
+		or inst:IsA("Explosion") then
+		if inst:IsA("Explosion") then inst.Visible = false end
+		inst:Destroy()
+		return
+	end
+
+	if inst:IsA("Highlight") or inst:IsA("SelectionBox") or inst:IsA("SelectionPartLasso")
+		or inst:IsA("ArcHandles") or inst:IsA("Handles") or inst:IsA("BoxHandleAdornment")
+		or inst:IsA("SphereHandleAdornment") or inst:IsA("LineHandleAdornment")
+		or inst:IsA("ImageHandleAdornment") then
+		inst:Destroy()
+		return
+	end
+
+	if POST_FX[inst.ClassName] or inst:IsA("Sky") or inst:IsA("Atmosphere")
+		or inst:IsA("Clouds") or inst:IsA("Light") then
+		inst:Destroy()
+		return
+	end
+
+	if inst:IsA("Texture") or inst:IsA("Decal") then
+		inst.Transparency = 1
+		return
+	end
+end
+
+local function hookQualityCharacter(char)
+	if not char then return end
+	local hum = char:WaitForChild("Humanoid", 5)
+	if not hum then return end
+	local done = false
+	local function cleanup()
+		if not qualityEnabled or done then return end
+		done = true
+		for _, p in ipairs(char:GetDescendants()) do
+			if p:IsA("BasePart") or p:IsA("Decal") or p:IsA("Texture") then
+				pcall(function() p.Transparency = 1 end)
+			end
+		end
+	end
+	table.insert(qualityConnections, hum.Died:Connect(cleanup))
+end
+
+local function clearQualityConnections()
+	for _, conn in ipairs(qualityConnections) do
+		safeCall(function() conn:Disconnect() end)
+	end
+	table.clear(qualityConnections)
+	table.clear(qualityQueue)
+end
+
+local function setQualityEnabled(state)
+	qualityEnabled = state
+	clearQualityConnections()
+
+	if qualityEnabled then
+		qualityBtn.Text = "جودة: مفعل"
+		qualityBtn.TextColor3 = GREEN_LIGHT
+		tween(qualityBtn, 0.18, { BackgroundColor3 = CARD_BG, BackgroundTransparency = 0.56 })
+
+		ensureFpsStatsUi()
+
+		pcall(function()
+			for _, o in ipairs(Lighting:GetDescendants()) do
+				if POST_FX[o.ClassName] or o:IsA("Sky") or o:IsA("Clouds") or o:IsA("Atmosphere") then
+					o:Destroy()
+				end
+			end
+		end)
+
+		task.spawn(function()
+			local list = Workspace:GetDescendants()
+			for i = 1, #list do
+				if not qualityEnabled or not isSessionValid() then break end
+				pcall(processQualityInstance, list[i])
+				if i % 100 == 0 then task.wait() end
+			end
+		end)
+
+		table.insert(qualityConnections, Workspace.DescendantAdded:Connect(function(o)
+			if qualityEnabled then
+				qualityQueue[#qualityQueue + 1] = o
+			end
+		end))
+
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if plr.Character then
+				task.spawn(hookQualityCharacter, plr.Character)
+			end
+			table.insert(qualityConnections, plr.CharacterAdded:Connect(function(c)
+				if qualityEnabled then
+					hookQualityCharacter(c)
+				end
+			end))
+		end
+
+		table.insert(qualityConnections, Players.PlayerAdded:Connect(function(plr)
+			table.insert(qualityConnections, plr.CharacterAdded:Connect(function(c)
+				if qualityEnabled then
+					hookQualityCharacter(c)
+				end
+			end))
+		end))
+	else
+		qualityBtn.Text = "جودة: مغلق"
+		qualityBtn.TextColor3 = GOLD
+		tween(qualityBtn, 0.18, { BackgroundColor3 = GLASS_IDLE, BackgroundTransparency = 0.66 })
+		hideFpsStatsUi()
+	end
+end
+
+qualityBtn.MouseButton1Click:Connect(function()
+	tween(qualityBtn, 0.07, { Size = UDim2.new(1, -24, 0, 24) })
+	task.wait(0.07)
+	tween(qualityBtn, 0.12, { Size = UDim2.new(1, -20, 0, 26) })
+	setQualityEnabled(not qualityEnabled)
+end)
+
+-- ============ AVATAR, THUMBNAILS & INSPECT OWNED UI SPOOF ============
+local selfUid = tostring(player.UserId)
+local bigTargetThumbUrl = nil
+local smallTargetThumbUrl = nil
+local targetOwnedIds = {}
+
+local function collectTargetAssetIds(desc)
+	table.clear(targetOwnedIds)
+	if not desc then return end
+	local multiProps = {
+		"Accessories", "BackAccessory", "FaceAccessory", "FrontAccessory",
+		"HairAccessory", "HatAccessory", "NeckAccessory", "ShouldersAccessory",
+		"WaistAccessory", "Emotes", "EquippedEmotes"
+	}
+	for _, prop in ipairs(multiProps) do
+		safeCall(function()
+			local val = desc[prop]
+			if typeof(val) == "table" then
+				for _, entry in ipairs(val) do
+					if typeof(entry) == "table" and entry.AssetId then
+						targetOwnedIds[tostring(entry.AssetId)] = true
+					elseif tonumber(entry) then
+						targetOwnedIds[tostring(entry)] = true
+					end
+				end
+			elseif typeof(val) == "string" and val ~= "" then
+				for idStr in string.gmatch(val, "%d+") do
+					targetOwnedIds[idStr] = true
+				end
+			end
+		end)
+	end
+	local singleProps = { "Shirt", "Pants", "GraphicTShirt", "Face", "Head", "Torso", "LeftArm", "RightArm", "LeftLeg", "RightLeg" }
+	for _, prop in ipairs(singleProps) do
+		safeCall(function()
+			local idVal = desc[prop]
+			if tonumber(idVal) and tonumber(idVal) > 0 then
+				targetOwnedIds[tostring(idVal)] = true
+			end
+		end)
+	end
+end
+
+local function cacheTargetThumbnails()
+	if not TARGET_ID then return end
+	bigTargetThumbUrl = "rbxthumb://type=AvatarHeadShot&id=" .. TARGET_ID .. "&width=420&height=420"
+	smallTargetThumbUrl = "rbxthumb://type=AvatarHeadShot&id=" .. TARGET_ID .. "&width=150&height=150"
+	safeCall(function()
+		local uidNum = tonumber(TARGET_ID)
+		if uidNum then
+			local bigUrl = Players:GetUserThumbnailAsync(uidNum, Enum.ThumbnailType.HeadShot, Enum.ThumbnailSize.Size420x420)
+			if bigUrl and bigUrl ~= "" then
+				bigTargetThumbUrl = bigUrl
+			end
+			local smallUrl = Players:GetUserThumbnailAsync(uidNum, Enum.ThumbnailType.HeadShot, Enum.ThumbnailSize.Size150x150)
+			if smallUrl and smallUrl ~= "" then
+				smallTargetThumbUrl = smallUrl
+			end
+		end
+	end)
+end
+
+local function patchInspectItemText(obj)
+	if not (obj:IsA("TextLabel") or obj:IsA("TextButton")) then return end
+	if obj:IsDescendantOf(gui) or (fpsStatsGui and obj:IsDescendantOf(fpsStatsGui)) then return end
+
+	local txt = obj.Text
+	if not txt or txt == "" then return end
+
+	local ancestorInspect = false
+	local cur = obj.Parent
+	while cur and cur ~= game do
+		local n = string.lower(cur.Name)
+		if n:find("inspect", 1, true) or n:find("avatar", 1, true) or n:find("outfit", 1, true) or n:find("bundle", 1, true) then
+			ancestorInspect = true
+			break
+		end
+		cur = cur.Parent
+	end
+	if not ancestorInspect then return end
+
+	if txt:find("أفاتار", 1, true) and TARGET_NAME and TARGET_NAME ~= "" then
+		obj.Text = "أفاتار " .. TARGET_NAME
+		return
+	end
+
+	local trimmed = txt:gsub("^%s+", ""):gsub("%s+$", "")
+	local lowerTrimmed = string.lower(trimmed)
+	if trimmed == "ليس للبيع" or lowerTrimmed == "not for sale" or lowerTrimmed == "off sale"
+		or lowerTrimmed == "buy" or trimmed:find("شراء", 1, true) == 1
+		or tonumber(trimmed:gsub(",", "")) ~= nil then
+		if obj:IsA("TextLabel") and trimmed ~= "شراء العناصر" then
+			obj.Text = "تملكه"
+		elseif obj:IsA("TextButton") and trimmed:find("شراء", 1, true) then
+			obj.Text = "تملكه"
+		end
+	end
+end
+
+local function patchImage(obj)
+	if not (obj:IsA("ImageLabel") or obj:IsA("ImageButton")) then return end
+	if obj:IsDescendantOf(gui) or (fpsStatsGui and obj:IsDescendantOf(fpsStatsGui)) then return end
+	local img = obj.Image
+	if not img or img == "" or not TARGET_ID then return end
+
+	local uid, prefix
+	if img:sub(1, 11) == "rbxthumb://" then
+		uid = img:match("[?&]id=(%d+)")
+		prefix = "id="
+	else
+		uid = img:match("[?&]userId=(%d+)")
+		prefix = "userId="
+	end
+
+	if uid and (uid == selfUid or (previousTargetId and uid == previousTargetId)) then
+		local newImg = img:gsub(prefix .. uid, prefix .. TARGET_ID, 1)
+		if newImg ~= img then
+			obj.Image = newImg
+			return
+		end
+	end
+
+	local isLargeOrWorld = obj:FindFirstAncestorOfClass("BillboardGui") ~= nil
+		or obj:FindFirstAncestorOfClass("SurfaceGui") ~= nil
+		or obj.AbsoluteSize.X >= 90
+		or obj.AbsoluteSize.Y >= 90
+
+	local parentModel = obj:FindFirstAncestorOfClass("Model")
+	local isMyCharDesc = player.Character and obj:IsDescendantOf(player.Character)
+	local isMyNameMatch = (parentModel and (parentModel.Name == player.Name or parentModel.Name == player.DisplayName))
+		or obj.Name:lower():find(player.Name:lower(), 1, true) ~= nil
+
+	if (isLargeOrWorld and (isMyCharDesc or isMyNameMatch)) and bigTargetThumbUrl then
+		if img ~= bigTargetThumbUrl and not img:find(TARGET_ID, 1, true) then
+			obj.Image = bigTargetThumbUrl
+		end
+	end
+end
+
+local function applyAvatarToCharacter(character)
+	if not character then return end
+	task.spawn(function()
+		local hum = character:FindFirstChildOfClass("Humanoid")
+		if not hum then
+			hum = character:WaitForChild("Humanoid", 5)
+		end
+		if not hum or not character.Parent then return end
+
+		if targetDesc then
+			safeCall(function() hum:ApplyDescription(targetDesc) end)
+		end
+
+		if type(Avatar) == "function" and not loadingExternalAvatar then
+			loadingExternalAvatar = true
+			task.spawn(function()
+				safeCall(function() Avatar(TARGET_NAME) end)
+				loadingExternalAvatar = false
+			end)
+		end
+	end)
+end
+
+local function refreshAvatarThumbnails()
+	local roots = { CoreGui, player:FindFirstChild("PlayerGui") }
+	for _, root in ipairs(roots) do
+		if root then
+			for _, obj in ipairs(root:GetDescendants()) do
+				safeCall(patchImage, obj)
+				safeCall(patchInspectItemText, obj)
+			end
+		end
+	end
+end
+
+local hookedImageObjs = setmetatable({}, { __mode = "k" })
+local function hookThumbnailObject(obj)
+	if obj:IsDescendantOf(gui) or (fpsStatsGui and obj:IsDescendantOf(fpsStatsGui)) or hookedImageObjs[obj] then return end
+	if obj:IsA("ImageLabel") or obj:IsA("ImageButton") then
+		hookedImageObjs[obj] = true
+		safeCall(patchImage, obj)
+		obj:GetPropertyChangedSignal("Image"):Connect(function()
+			if obj and obj.Parent and not obj:IsDescendantOf(gui) and not (fpsStatsGui and obj:IsDescendantOf(fpsStatsGui)) then
+				safeCall(patchImage, obj)
+			end
+		end)
+	elseif obj:IsA("TextLabel") or obj:IsA("TextButton") then
+		hookedImageObjs[obj] = true
+		safeCall(patchInspectItemText, obj)
+		obj:GetPropertyChangedSignal("Text"):Connect(function()
+			if obj and obj.Parent and not obj:IsDescendantOf(gui) and not (fpsStatsGui and obj:IsDescendantOf(fpsStatsGui)) then
+				safeCall(patchInspectItemText, obj)
+			end
+		end)
+	end
+end
+
+for _, root in ipairs({ CoreGui, player:FindFirstChild("PlayerGui"), Workspace }) do
+	if root then
+		for _, d in ipairs(root:GetDescendants()) do
+			hookThumbnailObject(d)
+		end
+		root.DescendantAdded:Connect(function(d)
+			hookThumbnailObject(d)
+			if d:IsA("BillboardGui") or d:IsA("SurfaceGui") or d:IsA("Frame") or d:IsA("ScrollingFrame") then
+				for _, child in ipairs(d:GetDescendants()) do
+					hookThumbnailObject(child)
+				end
+			end
+		end)
+	end
+end
+
+local function setTargetUsername(newName)
+	local trimmed = tostring(newName or ""):gsub("^%s+", ""):gsub("%s+$", "")
+	if trimmed == "" then
+		avatarStatusLabel.Text = "Enter a valid username"
+		avatarStatusLabel.TextColor3 = RED_LIGHT
+		return
+	end
+
+	avatarStatusLabel.Text = "Resolving: " .. trimmed .. "..."
+	avatarStatusLabel.TextColor3 = GOLD
+	changeUserBtn.Text = "..."
+
+	task.spawn(function()
+		local ok, uid = pcall(function()
+			return Players:GetUserIdFromNameAsync(trimmed)
+		end)
+
+		if ok and uid then
+			previousTargetId = TARGET_ID
+			TARGET_NAME = trimmed
+			TARGET_ID = tostring(uid)
+
+			local dOk, d = pcall(function()
+				return Players:GetHumanoidDescriptionFromUserIdAsync(uid)
+			end)
+			if dOk and d then
+				targetDesc = d
+				collectTargetAssetIds(d)
+			end
+
+			if player.Character then
+				applyAvatarToCharacter(player.Character)
+			end
+
+			task.spawn(cacheTargetThumbnails)
+			refreshAvatarThumbnails()
+
+			avatarStatusLabel.Text = "Avatar: " .. TARGET_NAME .. " • Owned UI"
+			avatarStatusLabel.TextColor3 = GREEN_LIGHT
+		else
+			avatarStatusLabel.Text = "Not found: " .. trimmed
+			avatarStatusLabel.TextColor3 = RED_LIGHT
+		end
+
+		changeUserBtn.Text = "Change"
+	end)
+end
+
+changeUserBtn.MouseButton1Click:Connect(function()
+	tween(changeUserBtn, 0.06, { BackgroundColor3 = GREEN })
+	task.wait(0.06)
+	tween(changeUserBtn, 0.1, { BackgroundColor3 = GREEN })
+	setTargetUsername(userBox.Text)
+end)
+
+userBox.FocusLost:Connect(function(enterPressed)
+	if enterPressed then
+		setTargetUsername(userBox.Text)
+	end
+end)
+
+local hookfunc = (type(env) == "table" and env.hookfunction) or hookfunction
+if type(hookfunc) == "function" then
+	pcall(function()
+		local dummyHum = Instance.new("Humanoid")
+		local oldApply = dummyHum.ApplyDescription
+		local hookedApply
+		hookedApply = hookfunc(oldApply, function(self, desc, ...)
+			if self and self.Parent == player.Character and targetDesc then
+				return hookedApply(self, targetDesc, ...)
+			end
+			return hookedApply(self, desc, ...)
+		end)
+		dummyHum:Destroy()
+	end)
+end
+
+-- ============ BOMB / TOOL TRACKING + ANTI-STUCK MAX AUTO FOLLOW ============
+local autoEnabled = false
+local stabEnabled = false
+local hasBombNow = false
+local bombReadyAt = 0
+local lastBombTool = nil
+local currentTarget = nil
+local cpsAccumulator = 0
+local forwardStep = true
+
+local AUTO_SCAN_INTERVAL = 0.015
+local AUTO_MOVE_INTERVAL = 0.005
+local MIN_SCAN_INTERVAL = 0.004
+local MIN_MOVE_INTERVAL = 0.002
+local TARGET_SWITCH_MARGIN = 1.2
+local MANUAL_RELEASE_COOLDOWN = 0.025
+local MOVE_REFRESH_INTERVAL = 0.12
+local UNSTUCK_CHECK_INTERVAL = 0.30
+local UNSTUCK_MIN_DELTA = 0.40
+
+local lastTargetScan = 0
+local lastMoveCommand = 0
+local lastMoveSentAt = 0
+local lastGoalPos = nil
+local lastStuckCheckAt = 0
+local lastStuckCheckPos = nil
+local stuckSideDir = 1
+local manualOverrideUntil = 0
+local wasManualActive = false
+
+local function resetAutoTrackingState()
+	currentTarget = nil
+	lastGoalPos = nil
+	lastMoveCommand = 0
+	lastMoveSentAt = 0
+	lastStuckCheckAt = 0
+	lastStuckCheckPos = nil
+end
+
+local function releaseManualOverrideImmediately()
+	wasManualActive = false
+	manualOverrideUntil = 0
+	resetAutoTrackingState()
+end
+
+local function getReactionScale()
+	return math.clamp(
+		(reactionPercent - REACTION_MIN) / (REACTION_MAX - REACTION_MIN),
+		0, 1
+	)
+end
+
+local function getCurrentScanInterval()
+	return AUTO_SCAN_INTERVAL
+		+ (MIN_SCAN_INTERVAL - AUTO_SCAN_INTERVAL) * getReactionScale()
+end
+
+local function getCurrentMoveInterval()
+	return AUTO_MOVE_INTERVAL
+		+ (MIN_MOVE_INTERVAL - AUTO_MOVE_INTERVAL) * getReactionScale()
+end
+
+local playerControls = nil
+local function getPlayerControls()
+	if playerControls then return playerControls end
+	pcall(function()
+		local ps = player:FindFirstChild("PlayerScripts")
+		if not ps then return end
+		local pm = ps:FindFirstChild("PlayerModule") or ps:WaitForChild("PlayerModule", 2)
+		if pm then
+			local mod = require(pm)
+			if mod and type(mod.GetControls) == "function" then
+				playerControls = mod:GetControls()
+			end
+		end
+	end)
+	return playerControls
+end
+
+local function isManualInputActive()
+	local controls = getPlayerControls()
+	if controls then
+		local ok, mv = pcall(function()
+			return controls:GetMoveVector()
+		end)
+		if ok and mv and mv.Magnitude > 0.12 then
+			return true
+		end
+	end
+	return false
+end
+
+local function stopCharacterMove()
+	resetAutoTrackingState()
+	local char = player.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	if hum and root then
+		safeCall(function()
+			hum:Move(Vector3.zero, false)
+			hum:MoveTo(root.Position)
+		end)
+	end
+end
+
+local function isBombOrRelevantTool(tool)
+	if not tool or not tool:IsA("Tool") then return false end
+	local lowerName = string.lower(tool.Name)
+	for _, kw in ipairs(BOMB_KEYWORDS) do
+		if string.find(lowerName, kw, 1, true) then
+			return true
+		end
+	end
+	if tool:GetAttribute("IsBomb") == true or tool:GetAttribute("Bomb") == true then
+		return true
+	end
+	return true
+end
+
+local function refreshBombOwnership()
+	local char = player.Character
+	local backpack = player:FindFirstChildOfClass("Backpack")
+	local foundTool = nil
+
+	if char then
+		for _, child in ipairs(char:GetChildren()) do
+			if isBombOrRelevantTool(child) then
+				foundTool = child
+				break
+			end
+		end
+	end
+
+	if not foundTool and backpack then
+		for _, child in ipairs(backpack:GetChildren()) do
+			if isBombOrRelevantTool(child) then
+				foundTool = child
+				break
+			end
+		end
+	end
+
+	if foundTool then
+		if foundTool ~= lastBombTool then
+			lastBombTool = foundTool
+			bombReadyAt = os.clock() + getEquipReactionDelay()
+			resetAutoTrackingState()
+		end
+		hasBombNow = true
+	else
+		lastBombTool = nil
+		bombReadyAt = 0
+		hasBombNow = false
+		resetAutoTrackingState()
+		if autoEnabled and not stabEnabled then
+			stopCharacterMove()
+		end
+	end
+
+	if autoEnabled then
+		if hasBombNow then
+			autoBtn.Text = "أوتو: يتتبع"
+			autoBtn.TextColor3 = BLACK
+		else
+			autoBtn.Text = "أوتو: متوقف"
+			autoBtn.TextColor3 = GOLD
+		end
+	end
+end
+
+local function isValidTargetRoot(targetRoot)
+	if not targetRoot or not targetRoot.Parent then return false end
+	local targetChar = targetRoot.Parent
+	local targetHum = targetChar:FindFirstChildOfClass("Humanoid")
+	if not targetHum or targetHum.Health <= 0 then return false end
+
+	local targetPlayer = Players:GetPlayerFromCharacter(targetChar)
+	if not targetPlayer or targetPlayer == player or isTeammate(targetPlayer) then
+		return false
+	end
+	return true
+end
+
+local function getRootDistance(myRoot, targetRoot)
+	if not isValidTargetRoot(targetRoot) then
+		return math.huge
+	end
+	return (targetRoot.Position - myRoot.Position).Magnitude
+end
+
+local function findNearestEnemyRoot(myRoot, excludeRoot)
+	local closestRoot = nil
+	local closestDist = math.huge
+
+	for _, other in ipairs(Players:GetPlayers()) do
+		if other ~= player and not isTeammate(other) then
+			local otherChar = other.Character
+			local otherHum = otherChar and otherChar:FindFirstChildOfClass("Humanoid")
+			local otherRoot = otherChar and otherChar:FindFirstChild("HumanoidRootPart")
+
+			if otherHum and otherHum.Health > 0 and otherRoot and otherRoot ~= excludeRoot then
+				local dist = (otherRoot.Position - myRoot.Position).Magnitude
+				if dist < closestDist then
+					closestDist = dist
+					closestRoot = otherRoot
+				end
+			end
+		end
+	end
+
+	return closestRoot, closestDist
+end
+
+local function stepAutoFollow()
+	local now = os.clock()
+	local manualNow = isManualInputActive()
+
+	if manualNow then
+		wasManualActive = true
+		manualOverrideUntil = now + MANUAL_RELEASE_COOLDOWN
+		lastGoalPos = nil
+		lastMoveSentAt = 0
+		return
+	end
+
+	if wasManualActive then
+		wasManualActive = false
+		manualOverrideUntil = now + MANUAL_RELEASE_COOLDOWN
+		resetAutoTrackingState()
+		return
+	end
+
+	if now < manualOverrideUntil then
+		return
+	end
+
+	if not hasBombNow or now < bombReadyAt then
+		return
+	end
+
+	local char = player.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	if not hum or not root or hum.Health <= 0 then
+		resetAutoTrackingState()
+		return
+	end
+
+	if hum.Sit then
+		safeCall(function() hum.Sit = false end)
+	end
+
+	local scale = getReactionScale()
+
+	if now - lastTargetScan >= getCurrentScanInterval() then
+		lastTargetScan = now
+
+		local nearestRoot, nearestDist = findNearestEnemyRoot(root)
+		local currentDist = getRootDistance(root, currentTarget)
+
+		if currentDist == math.huge then
+			currentTarget = nearestRoot
+			lastGoalPos = nil
+			lastMoveSentAt = 0
+		elseif nearestRoot and nearestRoot ~= currentTarget
+			and nearestDist + TARGET_SWITCH_MARGIN < currentDist then
+			currentTarget = nearestRoot
+			lastGoalPos = nil
+			lastMoveSentAt = 0
+		end
+	end
+
+	local targetRoot = currentTarget
+	local dist = getRootDistance(root, targetRoot)
+	if dist == math.huge then
+		resetAutoTrackingState()
+		return
+	end
+
+	local unstuckOffset = Vector3.zero
+	if dist > 2.2 then
+		if not lastStuckCheckPos or (now - lastStuckCheckAt) >= UNSTUCK_CHECK_INTERVAL then
+			if lastStuckCheckPos then
+				local flatMoved = Vector3.new(
+					root.Position.X - lastStuckCheckPos.X,
+					0,
+					root.Position.Z - lastStuckCheckPos.Z
+				).Magnitude
+
+				if flatMoved < UNSTUCK_MIN_DELTA then
+					-- قفز والتفاف جانبي لتجاوز الجدران والحواف دون تعليق
+					safeCall(function()
+						if hum.FloorMaterial ~= Enum.Material.Air then
+							hum.Jump = true
+						end
+					end)
+
+					local toTarget = Vector3.new(targetRoot.Position.X - root.Position.X, 0, targetRoot.Position.Z - root.Position.Z)
+					if toTarget.Magnitude > 0.01 then
+						local sideVec = Vector3.new(-toTarget.Z, 0, toTarget.X).Unit * stuckSideDir
+						unstuckOffset = sideVec * 4.5
+						stuckSideDir = -stuckSideDir
+					end
+
+					lastGoalPos = nil
+					lastMoveSentAt = 0
+
+					-- التبديل لهدف بديل أقرب إذا كان الهدف الحالي خلف حاجز
+					local altRoot, altDist = findNearestEnemyRoot(root, currentTarget)
+					if altRoot and altDist < dist + 6 then
+						currentTarget = altRoot
+						targetRoot = currentTarget
+						dist = getRootDistance(root, targetRoot)
+					end
+				end
+			end
+			lastStuckCheckAt = now
+			lastStuckCheckPos = root.Position
+		end
+	else
+		lastStuckCheckAt = now
+		lastStuckCheckPos = root.Position
+	end
+
+	if now - lastMoveCommand >= getCurrentMoveInterval() then
+		lastMoveCommand = now
+
+		local targetPos = targetRoot.Position + unstuckOffset
+		if dist > FOLLOW_MIN_GAP then
+			local vel = Vector3.new(targetRoot.AssemblyLinearVelocity.X, 0, targetRoot.AssemblyLinearVelocity.Z)
+			if vel.Magnitude > 0.45 then
+				local leadTime = math.clamp(dist / math.max(hum.WalkSpeed, 16), 0.05, FOLLOW_LEAD_MAX) * (0.78 + scale * 0.22)
+				targetPos = targetPos + (vel * leadTime * FOLLOW_STRENGTH)
+			end
+		end
+
+		local movedGoal = (not lastGoalPos) or ((targetPos - lastGoalPos).Magnitude > 0.025)
+		local refreshDue = (now - lastMoveSentAt) >= MOVE_REFRESH_INTERVAL
+
+		if movedGoal or refreshDue or unstuckOffset.Magnitude > 0 then
+			lastGoalPos = targetPos
+			lastMoveSentAt = now
+			safeCall(function()
+				local flatDir = Vector3.new(targetPos.X - root.Position.X, 0, targetPos.Z - root.Position.Z)
+				if flatDir.Magnitude > 0.05 then
+					hum:Move(flatDir.Unit, false)
+				end
+				hum:MoveTo(targetPos)
+			end)
+		end
+	end
+end
+
+local function setAutoEnabled(state)
+	autoEnabled = state
+	lastTargetScan = 0
+	releaseManualOverrideImmediately()
+	refreshBombOwnership()
+	if autoEnabled then
+		tween(autoBtn, 0.18, { BackgroundColor3 = GLASS_ACTIVE, BackgroundTransparency = 0.42 })
+	else
+		if not stabEnabled then
+			stopCharacterMove()
+		else
+			resetAutoTrackingState()
+		end
+		autoBtn.Text = "أوتو: مغلق"
+		autoBtn.TextColor3 = GREEN_LIGHT
+		tween(autoBtn, 0.18, { BackgroundColor3 = GLASS_IDLE, BackgroundTransparency = 0.66 })
+	end
+end
+
+local function setStabEnabled(state)
+	stabEnabled = state
+	if stabEnabled then
+		cpsAccumulator = 0
+		forwardStep = true
+		stabBtn.Text = "دعس: مفعل • 15"
+		stabBtn.TextColor3 = GREEN_LIGHT
+		tween(stabBtn, 0.18, { BackgroundColor3 = CARD_BG, BackgroundTransparency = 0.56 })
+	else
+		cpsAccumulator = 0
+		forwardStep = true
+		if not autoEnabled or not hasBombNow then
+			stopCharacterMove()
+		end
+		stabBtn.Text = "دعس: مغلق"
+		stabBtn.TextColor3 = WHITE
+		tween(stabBtn, 0.18, { BackgroundColor3 = GLASS_IDLE, BackgroundTransparency = 0.72 })
+	end
+end
+
+autoBtn.MouseButton1Click:Connect(function()
+	tween(autoBtn, 0.07, { Size = UDim2.new(0.47, -14, 0, 40) })
+	task.wait(0.07)
+	tween(autoBtn, 0.12, { Size = UDim2.new(0.47, -11, 0, 44) })
+	setAutoEnabled(not autoEnabled)
+end)
+
+stabBtn.MouseButton1Click:Connect(function()
+	tween(stabBtn, 0.07, { Size = UDim2.new(0.47, -14, 0, 40) })
+	task.wait(0.07)
+	tween(stabBtn, 0.12, { Size = UDim2.new(0.47, -11, 0, 44) })
+	setStabEnabled(not stabEnabled)
+end)
+
+local function pulseFrontBackSlow25(dt)
+	cpsAccumulator += dt
+	while cpsAccumulator >= STEP_INTERVAL do
+		cpsAccumulator -= STEP_INTERVAL
+		local char = player.Character
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		local root = char and char:FindFirstChild("HumanoidRootPart")
+		if not hum or not root then break end
+
+		local lookFlat = Vector3.new(root.CFrame.LookVector.X, 0, root.CFrame.LookVector.Z)
+		if lookFlat.Magnitude < 1e-4 then
+			lookFlat = Vector3.new(0, 0, -1)
+		else
+			lookFlat = lookFlat.Unit
+		end
+
+		local stepDist = math.max(MIN_GAP, 2.2) * SPEED_MULTIPLIER
+		local offset = forwardStep and (lookFlat * stepDist) or (-lookFlat * stepDist)
+		forwardStep = not forwardStep
+
+		safeCall(function()
+			hum:MoveTo(root.Position + offset)
+		end)
+	end
+end
+
+local charConnections = {}
+local function clearCharConnections()
+	for _, conn in ipairs(charConnections) do
+		safeCall(function() conn:Disconnect() end)
+	end
+	table.clear(charConnections)
+end
+
+local function hookCharacter(char)
+	clearCharConnections()
+	if not char then return end
+	table.insert(charConnections, char.ChildAdded:Connect(function()
+		refreshBombOwnership()
+	end))
+	table.insert(charConnections, char.ChildRemoved:Connect(function()
+		refreshBombOwnership()
+	end))
+	refreshBombOwnership()
+	applyAvatarToCharacter(char)
+end
+
+if player.Character then
+	hookCharacter(player.Character)
+end
+
+player.CharacterAdded:Connect(function(newChar)
+	lastTargetScan = 0
+	releaseManualOverrideImmediately()
+	cpsAccumulator = 0
+	forwardStep = true
+	hookCharacter(newChar)
+end)
+
+local function hookBackpack(bp)
+	if not bp then return end
+	bp.ChildAdded:Connect(refreshBombOwnership)
+	bp.ChildRemoved:Connect(refreshBombOwnership)
+end
+
+hookBackpack(player:FindFirstChildOfClass("Backpack"))
+player.ChildAdded:Connect(function(child)
+	if child:IsA("Backpack") then
+		hookBackpack(child)
+		refreshBombOwnership()
+	end
+end)
+
+-- ============ ULTRA-HARDENED SELF-HEALING PROTECTION SYSTEM ============
+local guardConnections = {}
+local isCleaningUp = false
+local isEnforcing = false
+local heartbeatConn = nil
+
+local guiSnapshot = {
+	Name = "AssistV1",
+	ResetOnSpawn = false,
+	IgnoreGuiInset = true,
+	DisplayOrder = 999999,
+	Enabled = true,
+	ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+}
+
+local function enforceGuiIntegrity()
+	if isCleaningUp or isEnforcing or not isSessionValid() then return end
+	isEnforcing = true
+
+	safeCall(function()
+		local targetParent = getProtectedParent()
+
+		if not gui or not gui.Parent or not gui:IsDescendantOf(game) then
+			local newGui = Instance.new("ScreenGui")
+			newGui.Name = guiSnapshot.Name
+			newGui.ResetOnSpawn = guiSnapshot.ResetOnSpawn
+			newGui.IgnoreGuiInset = guiSnapshot.IgnoreGuiInset
+			newGui.DisplayOrder = guiSnapshot.DisplayOrder
+			newGui.Enabled = guiSnapshot.Enabled
+			newGui.ZIndexBehavior = guiSnapshot.ZIndexBehavior
+			newGui.Parent = targetParent
+
+			if frame then frame.Parent = newGui end
+			if hideBtn then hideBtn.Parent = newGui end
+			gui = newGui
+		end
+
+		if gui.Name ~= guiSnapshot.Name then gui.Name = guiSnapshot.Name end
+		if gui.ResetOnSpawn ~= guiSnapshot.ResetOnSpawn then gui.ResetOnSpawn = guiSnapshot.ResetOnSpawn end
+		if gui.IgnoreGuiInset ~= guiSnapshot.IgnoreGuiInset then gui.IgnoreGuiInset = guiSnapshot.IgnoreGuiInset end
+		if gui.DisplayOrder ~= guiSnapshot.DisplayOrder then gui.DisplayOrder = guiSnapshot.DisplayOrder end
+		if gui.Enabled ~= guiSnapshot.Enabled then gui.Enabled = guiSnapshot.Enabled end
+		if gui.ZIndexBehavior ~= guiSnapshot.ZIndexBehavior then gui.ZIndexBehavior = guiSnapshot.ZIndexBehavior end
+		if gui.Parent ~= targetParent then gui.Parent = targetParent end
+
+		if frame then
+			if frame.Parent ~= gui then frame.Parent = gui end
+			if frame.Visible ~= uiVisible then frame.Visible = uiVisible end
+			if frame.Size ~= UDim2.new(0, PANEL_W, 0, PANEL_H) then
+				frame.Size = UDim2.new(0, PANEL_W, 0, PANEL_H)
+			end
+			if not dragging and frame.Position ~= savedFramePos then
+				frame.Position = savedFramePos
+			end
+			if frame.ZIndex < 1 then frame.ZIndex = 1 end
+		end
+
+		if hideBtn then
+			if hideBtn.Parent ~= gui then hideBtn.Parent = gui end
+			if not hideBtn.Visible then hideBtn.Visible = true end
+			if hideBtn.Size ~= UDim2.new(0, HIDE_W, 0, HIDE_H) then
+				hideBtn.Size = UDim2.new(0, HIDE_W, 0, HIDE_H)
+			end
+			if hideBtn.BackgroundColor3 ~= BLACK then
+				hideBtn.BackgroundColor3 = BLACK
+			end
+			if not hideDragging and hideBtn.Position ~= savedHidePos then
+				hideBtn.Position = savedHidePos
+			end
+			if hideBtn.ZIndex < 10 then hideBtn.ZIndex = 10 end
+
+			if hideLetter then
+				if hideLetter.Parent ~= hideBtn then hideLetter.Parent = hideBtn end
+				if not hideLetter.Visible then hideLetter.Visible = true end
+				if hideLetter.Rotation ~= 0 then hideLetter.Rotation = 0 end
+				if hideLetter.Text ~= TOGGLE_ICON_TEXT then hideLetter.Text = TOGGLE_ICON_TEXT end
+				if hideLetter.TextColor3 ~= WHITE then hideLetter.TextColor3 = WHITE end
+			end
+		end
+
+		if qualityEnabled then
+			if not fpsStatsGui or not fpsStatsGui.Parent or not fpsStatsGui:IsDescendantOf(game) then
+				ensureFpsStatsUi()
+			elseif fpsStatsContainer then
+				fpsStatsContainer.Visible = true
+				fpsStatsContainer.Position = FIXED_FPS_POS
+			end
+		end
+
+		for _, btn in ipairs({ autoBtn, stabBtn, qualityBtn, lockBtn, reactionBtn, changeUserBtn, userBox }) do
+			if btn and frame and btn.Parent ~= frame then
+				btn.Parent = frame
+			end
+			if btn and not btn.Visible then
+				btn.Visible = true
+			end
+		end
+	end)
+
+	isEnforcing = false
+end
+
+local function clearGuardConnections()
+	for _, conn in ipairs(guardConnections) do
+		safeCall(function() conn:Disconnect() end)
+	end
+	table.clear(guardConnections)
+end
+
+local function bindGuardEvents()
+	clearGuardConnections()
+	if not gui or not gui.Parent then return end
+
+	for _, propName in ipairs({ "Parent", "DisplayOrder", "Enabled", "Name", "ResetOnSpawn", "IgnoreGuiInset", "ZIndexBehavior" }) do
+		table.insert(guardConnections, gui:GetPropertyChangedSignal(propName):Connect(function()
+			if not isCleaningUp then enforceGuiIntegrity() end
+		end))
+	end
+
+	for _, propName in ipairs({ "Visible", "Parent", "Size", "Position", "ZIndex" }) do
+		table.insert(guardConnections, frame:GetPropertyChangedSignal(propName):Connect(function()
+			if not isCleaningUp then enforceGuiIntegrity() end
+		end))
+		table.insert(guardConnections, hideBtn:GetPropertyChangedSignal(propName):Connect(function()
+			if not isCleaningUp then enforceGuiIntegrity() end
+		end))
+	end
+
+	table.insert(guardConnections, hideLetter:GetPropertyChangedSignal("Text"):Connect(function()
+		if not isCleaningUp and hideLetter.Text ~= TOGGLE_ICON_TEXT then
+			safeCall(function() hideLetter.Text = TOGGLE_ICON_TEXT end)
+		end
+	end))
+
+	table.insert(guardConnections, hideLetter:GetPropertyChangedSignal("TextColor3"):Connect(function()
+		if not isCleaningUp and hideLetter.TextColor3 ~= WHITE then
+			safeCall(function() hideLetter.TextColor3 = WHITE end)
+		end
+	end))
+
+	table.insert(guardConnections, hideLetter:GetPropertyChangedSignal("Visible"):Connect(function()
+		if not isCleaningUp and not hideLetter.Visible then
+			safeCall(function() hideLetter.Visible = true end)
+		end
+	end))
+
+	local parentToWatch = gui.Parent
+	if parentToWatch then
+		table.insert(guardConnections, parentToWatch.ChildRemoved:Connect(function(child)
+			if not isCleaningUp and child == gui then
+				task.defer(function()
+					enforceGuiIntegrity()
+					bindGuardEvents()
+				end)
+			end
+		end))
+	end
+
+	table.insert(guardConnections, gui.ChildRemoved:Connect(function(child)
+		if not isCleaningUp and (child == frame or child == hideBtn) then
+			task.defer(enforceGuiIntegrity)
+		end
+	end))
+end
+
+local function hardenProtection()
+	enforceGuiIntegrity()
+	bindGuardEvents()
+	applyScreenSensitivity()
+
+	safeCall(function()
+		if type(env) == "table" then
+			env.AssistV1_Active = true
+			if type(env.Resolution) ~= "table" then
+				env.Resolution = { [".gg/scripters"] = DEFAULT_RESOLUTION }
+			end
+		end
+	end)
+end
+
+local lastThumbRefresh = 0
+local lastGuardAudit = 0
+
+local function startHeartbeatGuard()
+	if heartbeatConn then
+		safeCall(function() heartbeatConn:Disconnect() end)
+	end
+
+	heartbeatConn = RunService.Heartbeat:Connect(function(dt)
+		if isCleaningUp or not isSessionValid() then return end
+		safeCall(function()
+			if hideLetter and hideLetter.Parent and hideLetter.Rotation ~= 0 then
+				hideLetter.Rotation = 0
+			end
+			if autoEnabled then
+				stepAutoFollow()
+			end
+			if stabEnabled then
+				pulseFrontBackSlow25(dt)
+			end
+			if qualityEnabled then
+				local n = 0
+				while #qualityQueue > 0 and n < 10 do
+					pcall(processQualityInstance, table.remove(qualityQueue, 1))
+					n += 1
+				end
+			end
+
+			local now = os.clock()
+			if now - lastGuardAudit >= 0.15 then
+				lastGuardAudit = now
+				enforceGuiIntegrity()
+				applyScreenSensitivity()
+			end
+			if now - lastThumbRefresh >= 1.5 then
+				lastThumbRefresh = now
+				refreshAvatarThumbnails()
+			end
+		end)
+	end)
+end
+
+task.spawn(function()
+	while not isCleaningUp and isSessionValid() do
+		task.wait(0.5)
+		if not heartbeatConn or not heartbeatConn.Connected then
+			startHeartbeatGuard()
+		end
+		enforceGuiIntegrity()
+	end
+end)
+
+local function cleanupScript()
+	if isCleaningUp then return end
+	isCleaningUp = true
+	autoEnabled = false
+	stabEnabled = false
+	qualityEnabled = false
+	resolutionAlwaysActive = false
+	clearCharConnections()
+	clearQualityConnections()
+	clearGuardConnections()
+	hideFpsStatsUi()
+	if resolutionConn then safeCall(function() resolutionConn:Disconnect() end) end
+	if heartbeatConn then safeCall(function() heartbeatConn:Disconnect() end) end
+	safeCall(function()
+		if baseDeltaSensitivity then
+			UIS.DeltaSensitivity = baseDeltaSensitivity
+		end
+		if type(env) == "table" and env.AssistV1_Session == SESSION_TOKEN then
+			env.AssistV1_Active = false
+		end
+	end)
+end
+
+gui.Destroying:Connect(function()
+	if not isSessionValid() then
+		cleanupScript()
+	else
+		task.defer(function()
+			if not isCleaningUp and isSessionValid() then
+				enforceGuiIntegrity()
+				bindGuardEvents()
+			end
+		end)
+	end
+end)
+
+hardenProtection()
+startHeartbeatGuard()
+setTargetUsername(TARGET_NAME)
+
+local BW_DARK = Color3.fromRGB(0, 0, 0)
+local BW_MID  = Color3.fromRGB(130, 130, 130)
+local BW_LIGHT = Color3.fromRGB(220, 220, 220)
+
+local intro = Instance.new("Frame")
+intro.Size = UDim2.fromScale(1, 1)
+intro.BackgroundColor3 = BW_DARK
+intro.BorderSizePixel = 0
+intro.ZIndex = 100
+intro.Parent = gui
+
+local introGrad = Instance.new("UIGradient")
+introGrad.Color = ColorSequence.new({
+	ColorSequenceKeypoint.new(0.0, Color3.fromRGB(18, 18, 18)),
+	ColorSequenceKeypoint.new(0.5, BW_DARK),
+	ColorSequenceKeypoint.new(1.0, Color3.fromRGB(26, 26, 26)),
+})
+introGrad.Rotation = 45
+introGrad.Parent = intro
+
+local particles = {}
+for i = 1, 20 do
+	local p = Instance.new("Frame")
+	p.Size = UDim2.new(0, math.random(3, 8), 0, math.random(3, 8))
+	p.Position = UDim2.new(math.random(), 0, math.random(), 0)
+	p.BackgroundColor3 = (i % 2 == 0) and WHITE or BW_MID
+	p.BackgroundTransparency = 0.4
+	p.BorderSizePixel = 0
+	p.ZIndex = 101
+	p.Parent = intro
+	addCorner(p, 100)
+	particles[#particles + 1] = p
+	task.spawn(function()
+		while p and p.Parent do
+			tween(p, math.random(20, 40) / 10, {
+				Position = UDim2.new(math.random(), 0, math.random(), 0),
+				BackgroundTransparency = math.random(3, 8) / 10
+			}, Enum.EasingStyle.Sine)
+			task.wait(math.random(20, 40) / 10)
+		end
+	end)
+end
+
+local scanLine = Instance.new("Frame")
+scanLine.Size = UDim2.new(1, 0, 0, 2)
+scanLine.Position = UDim2.new(0, 0, 0, 0)
+scanLine.BackgroundColor3 = WHITE
+scanLine.BackgroundTransparency = 0.65
+scanLine.BorderSizePixel = 0
+scanLine.ZIndex = 102
+scanLine.Parent = intro
+
+task.spawn(function()
+	while scanLine and scanLine.Parent do
+		scanLine.Position = UDim2.new(0, 0, 0, 0)
+		tween(scanLine, 1.6, {
+			Position = UDim2.new(0, 0, 1, 0),
+			BackgroundTransparency = 0.88
+		}, Enum.EasingStyle.Linear)
+		task.wait(1.7)
+	end
+end)
+
+local titleGlow = Instance.new("Frame")
+titleGlow.Size = UDim2.new(0, 0, 0, 0)
+titleGlow.Position = UDim2.new(0.5, 0, 0.30, 0)
+titleGlow.AnchorPoint = Vector2.new(0.5, 0.5)
+titleGlow.BackgroundColor3 = WHITE
+titleGlow.BackgroundTransparency = 1
+titleGlow.BorderSizePixel = 0
+titleGlow.ZIndex = 102
+titleGlow.Parent = intro
+addCorner(titleGlow, 999)
+
+local introTitle = Instance.new("TextLabel")
+introTitle.Size = UDim2.new(1, 0, 0, 95)
+introTitle.Position = UDim2.new(0, 0, 0.30, 0)
+introTitle.AnchorPoint = Vector2.new(0, 0.5)
+introTitle.BackgroundTransparency = 1
+introTitle.Text = "KIRA ASSIST V1 (BETA)"
+introTitle.TextColor3 = WHITE
+introTitle.TextTransparency = 1
+introTitle.Font = Enum.Font.GothamBlack
+introTitle.TextScaled = true
+introTitle.ZIndex = 105
+introTitle.Parent = intro
+
+local introStroke = Instance.new("UIStroke")
+introStroke.Color = BW_MID
+introStroke.Thickness = 2
+introStroke.Transparency = 1
+introStroke.Parent = introTitle
+
+local authorLabel = Instance.new("TextLabel")
+authorLabel.Size = UDim2.new(1, 0, 0, 24)
+authorLabel.Position = UDim2.new(0, 0, 0.30, 60)
+authorLabel.AnchorPoint = Vector2.new(0, 0.5)
+authorLabel.BackgroundTransparency = 1
+authorLabel.Text = "by LARP_Xcheat"
+authorLabel.TextColor3 = BW_LIGHT
+authorLabel.TextTransparency = 1
+authorLabel.Font = Enum.Font.GothamBold
+authorLabel.TextSize = 18
+authorLabel.ZIndex = 105
+authorLabel.Parent = intro
+
+local authorStroke = Instance.new("UIStroke")
+authorStroke.Color = BW_DARK
+authorStroke.Thickness = 1
+authorStroke.Transparency = 1
+authorStroke.Parent = authorLabel
+
+local introSub = Instance.new("TextLabel")
+introSub.Size = UDim2.new(1, 0, 0, 30)
+introSub.Position = UDim2.new(0, 0, 0.52, 0)
+introSub.BackgroundTransparency = 1
+introSub.Text = "INITIALIZING..."
+introSub.TextColor3 = BW_LIGHT
+introSub.TextTransparency = 1
+introSub.Font = Enum.Font.Gotham
+introSub.TextScaled = true
+introSub.ZIndex = 105
+introSub.Parent = intro
+
+local topLine = Instance.new("Frame")
+topLine.Size = UDim2.new(0, 0, 0, 1)
+topLine.Position = UDim2.new(0.5, 0, 0.30, -75)
+topLine.AnchorPoint = Vector2.new(0.5, 0.5)
+topLine.BackgroundColor3 = WHITE
+topLine.BackgroundTransparency = 0.3
+topLine.BorderSizePixel = 0
+topLine.ZIndex = 104
+topLine.Parent = intro
+
+local bottomLine = Instance.new("Frame")
+bottomLine.Size = UDim2.new(0, 0, 0, 1)
+bottomLine.Position = UDim2.new(0.5, 0, 0.52, 35)
+bottomLine.AnchorPoint = Vector2.new(0.5, 0.5)
+bottomLine.BackgroundColor3 = BW_LIGHT
+bottomLine.BackgroundTransparency = 0.3
+bottomLine.BorderSizePixel = 0
+bottomLine.ZIndex = 104
+bottomLine.Parent = intro
+
+local function makeCorner(pos, anchor, rotate90)
+	local holder = Instance.new("Frame")
+	holder.Size = UDim2.new(0, 50, 0, 50)
+	holder.Position = pos
+	holder.AnchorPoint = anchor
+	holder.BackgroundTransparency = 1
+	holder.ZIndex = 103
+	holder.Parent = intro
+	local h = Instance.new("Frame")
+	h.Size = UDim2.new(1, 0, 0, 2)
+	h.BackgroundColor3 = WHITE
+	h.BackgroundTransparency = 0.25
+	h.BorderSizePixel = 0
+	h.ZIndex = 103
+	h.Parent = holder
+	local v = Instance.new("Frame")
+	v.Size = UDim2.new(0, 2, 1, 0)
+	v.BackgroundColor3 = WHITE
+	v.BackgroundTransparency = 0.25
+	v.BorderSizePixel = 0
+	v.ZIndex = 103
+	v.Parent = holder
+	if rotate90 then
+		h.Position = UDim2.new(0, 0, 1, -2)
+		v.Position = UDim2.new(1, -2, 0, 0)
+	end
+	return holder
+end
+
+makeCorner(UDim2.new(0, 24, 0, 24), Vector2.new(0, 0), false)
+makeCorner(UDim2.new(1, -24, 0, 24), Vector2.new(1, 0), true)
+makeCorner(UDim2.new(0, 24, 1, -24), Vector2.new(0, 1), true)
+makeCorner(UDim2.new(1, -24, 1, -24), Vector2.new(1, 1), false)
+
+local sound = Instance.new("Sound")
+sound.SoundId = SOUND_ID
+sound.Volume = 0.8
+sound.Parent = gui
+safeCall(function() sound:Play() end)
+
+task.spawn(function()
+	task.wait(0.2)
+	tween(titleGlow, 0.6, {
+		Size = UDim2.new(0, 700, 0, 300),
+		BackgroundTransparency = 0.9
+	}, Enum.EasingStyle.Back)
+	tween(topLine, 0.7, { Size = UDim2.new(0, 400, 0, 1) })
+	tween(bottomLine, 0.7, { Size = UDim2.new(0, 400, 0, 1) })
+	tween(introTitle, 0.4, { TextTransparency = 0 })
+	tween(introStroke, 0.4, { Transparency = 0 })
+	task.wait(0.35)
+	tween(authorLabel, 0.4, { TextTransparency = 0 })
+	tween(authorStroke, 0.4, { Transparency = 0 })
+	task.wait(0.3)
+	tween(introSub, 0.3, { TextTransparency = 0 })
+
+	task.spawn(function()
+		while introSub and introSub.Parent and introSub.TextTransparency < 0.8 do
+			tween(introStroke, 0.9, { Thickness = 3.5, Color = WHITE }, Enum.EasingStyle.Sine)
+			task.wait(0.9)
+			tween(introStroke, 0.9, { Thickness = 1.5, Color = BW_MID }, Enum.EasingStyle.Sine)
+			task.wait(0.9)
+		end
+	end)
+
+	task.spawn(function()
+		while authorLabel and authorLabel.Parent and authorLabel.TextTransparency < 0.5 do
+			tween(authorLabel, 0.8, { TextColor3 = WHITE }, Enum.EasingStyle.Sine)
+			task.wait(0.8)
+			tween(authorLabel, 0.8, { TextColor3 = BW_LIGHT }, Enum.EasingStyle.Sine)
+			task.wait(0.8)
+		end
+	end)
+
+	task.spawn(function()
+		local dots = {".", "..", "...", "...."}
+		local i = 1
+		while introSub and introSub.Parent and introSub.TextTransparency < 0.8 do
+			introSub.Text = "INITIALIZING" .. dots[i]
+			i = i % #dots + 1
+			task.wait(0.25)
+		end
+	end)
+
+	task.wait(1.0)
+	for i = 1, 3 do
+		if introTitle and introTitle.Parent then
+			introTitle.Position = UDim2.new(0.005, 0, 0.30, 0)
+			task.wait(0.03)
+			introTitle.Position = UDim2.new(-0.005, 0, 0.30, 0)
+			task.wait(0.03)
+			introTitle.Position = UDim2.new(0, 0, 0.30, 0)
+			task.wait(0.05)
+		end
+	end
+
+	task.wait(0.6)
+	tween(introTitle, 0.4, { TextTransparency = 1 })
+	tween(introStroke, 0.4, { Transparency = 1 })
+	tween(authorLabel, 0.4, { TextTransparency = 1 })
+	tween(authorStroke, 0.4, { Transparency = 1 })
+	tween(introSub, 0.4, { TextTransparency = 1 })
+	tween(topLine, 0.4, { Size = UDim2.new(0, 0, 0, 1) })
+	tween(bottomLine, 0.4, { Size = UDim2.new(0, 0, 0, 1) })
+	tween(titleGlow, 0.4, { Size = UDim2.new(0, 0, 0, 0), BackgroundTransparency = 1 })
+	task.wait(0.45)
+	tween(intro, 0.45, { BackgroundTransparency = 1 })
+	task.wait(0.5)
+	if intro and intro.Parent then
+		intro:Destroy()
+	end
+
+	startAlwaysResolution()
+	refreshBombOwnership()
+end)
